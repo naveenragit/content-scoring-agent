@@ -1,0 +1,43 @@
+# --- Secrets / local configuration -------------------------------------------
+# Never commit real Foundry endpoints, project paths, or credentials.
+.env
+.env.*
+!.env.example
+
+# --- Generated output ---------------------------------------------------------
+# Score CSVs and any other run artifacts.
+out/
+*.csv
+
+# --- Sample input files -------------------------------------------------------
+# Keep the folder, ignore its contents (e.g. confidential source PDFs).
+samplefiles/*
+!samplefiles/.gitkeep
+
+# --- Python virtual environments ----------------------------------------------
+.venv/
+venv/
+env/
+ENV/
+
+# --- Python byte-code / caches ------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# --- Packaging / build artifacts ----------------------------------------------
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# --- Editor / OS noise --------------------------------------------------------
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

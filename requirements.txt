@@ -1,0 +1,15 @@
+# PDF text extraction
+pdfplumber>=0.11
+
+# pdfplumber -> pdfminer.six pulls in cryptography. Cap it so platforms without
+# a prebuilt wheel for the very latest release (e.g. Windows ARM64) install the
+# last version that does ship one, instead of building from Rust source.
+cryptography<=46.0.3
+
+# Load AI_FOUNDRY_PROJECT_ENDPOINT / AZURE_AI_MODEL_DEPLOYMENT_NAME from a .env
+python-dotenv>=1.0
+
+# Azure AI Foundry inference (Azure OpenAI surface) + Azure AD auth.
+# Authenticate with `az login`; no API key required.
+openai>=1.40
+azure-identity>=1.17
