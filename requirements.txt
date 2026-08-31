@@ -1,6 +1,9 @@
 # PDF text extraction
 pdfplumber>=0.11
 
+# Excel workbook read/write (scoring sheet input and score write-back)
+openpyxl>=3.1
+
 # pdfplumber -> pdfminer.six pulls in cryptography. Cap it so platforms without
 # a prebuilt wheel for the very latest release (e.g. Windows ARM64) install the
 # last version that does ship one, instead of building from Rust source.
