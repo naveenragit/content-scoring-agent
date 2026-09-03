@@ -1,6 +1,6 @@
 """CLI: score analyst commentary rows in an Excel workbook with Foundry agents.
 
-Pipeline, one memo row at a time:
+For each memo row, run concurrently across ``--workers`` rows:
   1. Read the row's ``notes`` HTML and flatten it to text (``src.excel_source``).
   2. Screen it once against every metric to decide which ones the memo actually
      has enough information to score (``src.screener``).
@@ -8,34 +8,46 @@ Pipeline, one memo row at a time:
      ``.txt`` prompt in ``samplefiles/AgentDefiitions``, named after the score
      column it fills (``src.agent_defs`` -> ``src.scorer``).
   4. Write the integer scores back into the workbook's metric columns --
-     ``SKIPPED`` where screening said no -- plus a detail sheet holding each
-     agent's rationale, evidence, and confidence (``src.excel_writer``).
+     ``SKIPPED`` or ``ERROR`` where no score was produced -- plus a detail
+     sheet holding each agent's rationale, evidence, and confidence
+     (``src.excel_writer``).
 
-Configuration (env vars, or a ``.env`` file in this folder):
+Every result is appended to a progress CSV the moment it is produced; the
+workbook is flushed every ``--checkpoint-every`` rows. Ctrl+C cancels queued
+rows and saves what finished.
+
+Configuration (env vars, or a ``.env`` file in this folder). Persistent tuning
+knobs live here; per-invocation slicing (``--limit``, ``--skip``) is CLI-only:
     AI_FOUNDRY_PROJECT_ENDPOINT     (required) Foundry project endpoint.
     AZURE_AI_MODEL_DEPLOYMENT_NAME  (required) Model deployment name.
     AZURE_AI_API_VERSION            (optional) Defaults to 2024-10-21.
+    AZURE_AI_REASONING_EFFORT       (optional) Effort for reasoning models.
+    SCORING_WORKERS                 (optional) Rows scored concurrently.
+    SCORING_CHECKPOINT_EVERY        (optional) Rows between workbook flushes.
 Run ``az login`` for Azure AD authentication.
 
 Usage:
     python score_excel.py <workbook.xlsx> [--limit N | --all] [--skip N]
-                          [--metrics "Litigation,Management"] [--dry-run]
+                          [--metrics "Litigation,Management"] [--workers N]
+                          [--reasoning-effort high] [--dry-run]
 """
 
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 import threading
-from collections import Counter
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
 from pathlib import Path
+from uuid import uuid4
 
 # Make `from src...` imports work when run as a script from any cwd.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from src.agent_defs import DEFAULT_AGENT_DIR, load_agents  # noqa: E402
+from src.agent_defs import DEFAULT_AGENT_DIR, Agent, load_agents  # noqa: E402
+from src.config import env_int, load_env  # noqa: E402
 from src.excel_source import MemoRow, read_memos, score_columns  # noqa: E402
 from src.excel_writer import (  # noqa: E402
     MetricOutcome,
@@ -43,23 +55,11 @@ from src.excel_writer import (  # noqa: E402
     workbook_lock,
     write_results,
 )
-from src.scorer import load_env  # noqa: E402 - stdlib-only at import time
 
 DEFAULT_LIMIT = 10  # keep development runs cheap; --all processes the sheet
 DEFAULT_WORKERS = 5
 DEFAULT_CHECKPOINT = 25  # rows between workbook flushes
 DEFAULT_PROGRESS_CSV = Path(__file__).resolve().parent / "out" / "progress.csv"
-
-_progress_lock = threading.Lock()
-
-
-def _env_int(name: str, default: int) -> int:
-    raw = os.environ.get(name, "").strip()
-    try:
-        return int(raw) if raw else default
-    except ValueError:
-        print(f"warning: {name}={raw!r} is not an integer; using {default}", file=sys.stderr)
-        return default
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
@@ -118,17 +118,17 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument(
         "--workers",
         type=int,
-        default=_env_int("SCORING_WORKERS", DEFAULT_WORKERS),
+        default=env_int("SCORING_WORKERS", DEFAULT_WORKERS),
         help="Rows scored concurrently. Overrides SCORING_WORKERS. "
         f"Default: {DEFAULT_WORKERS}. Use 1 for sequential.",
     )
     p.add_argument(
         "--checkpoint-every",
         type=int,
-        default=DEFAULT_CHECKPOINT,
-        help=f"Flush results to the workbook every N completed rows. Default: "
-        f"{DEFAULT_CHECKPOINT}. Every result is appended to the progress CSV "
-        "immediately regardless.",
+        default=env_int("SCORING_CHECKPOINT_EVERY", DEFAULT_CHECKPOINT),
+        help="Flush results to the workbook every N completed rows. Overrides "
+        f"SCORING_CHECKPOINT_EVERY. Default: {DEFAULT_CHECKPOINT}. Every result "
+        "is appended to the progress CSV immediately regardless.",
     )
     p.add_argument(
         "--progress-csv",
@@ -152,7 +152,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 
 def _resolve_metrics(
     headers: list[str], agent_dir: Path, requested: str | None
-) -> tuple[dict, list[str]]:
+) -> tuple[dict[str, Agent], list[str]]:
     """Pair the sheet's score columns with their agent definitions."""
     available = load_agents(agent_dir)
     columns = score_columns(headers)
@@ -164,6 +164,12 @@ def _resolve_metrics(
             raise KeyError(
                 f"No column in the sheet for metric(s): {', '.join(missing_cols)}. "
                 f"Score columns are: {', '.join(columns)}"
+            )
+        missing_agents = [m for m in wanted if m not in available]
+        if missing_agents:
+            raise KeyError(
+                f"No agent definition for metric(s): {', '.join(missing_agents)}. "
+                f"Available: {', '.join(sorted(available))}"
             )
     else:
         wanted = [c for c in columns if c in available]
@@ -181,23 +187,23 @@ def _resolve_metrics(
 
 def _process_row(
     memo: MemoRow,
-    agents: dict,
+    agents: dict[str, Agent],
     summaries: dict[str, str],
     *,
     no_screen: bool,
     max_chars: int | None,
     on_outcome,
-) -> tuple[list[MetricOutcome], list[str]]:
-    """Screen one memo, score the metrics that survive, and report both.
+) -> list[str]:
+    """Screen one memo and score the metrics that survive.
 
     Runs on a worker thread, so it returns its log lines instead of printing
-    them; ``on_outcome`` is called as each agent finishes.
+    them. Results are handed to ``on_outcome`` as each agent finishes rather
+    than returned, so an interrupted row still contributes what it completed.
     """
     from src.scorer import score_document
     from src.screener import screen_metrics
 
     log: list[str] = []
-    outcomes: list[MetricOutcome] = []
     screen_error: str | None = None
 
     if not memo.text.strip():
@@ -218,18 +224,14 @@ def _process_row(
             log.append(f"  scorable: {', '.join(chosen) if chosen else '(none)'}")
 
     for metric, agent in agents.items():
-        base = dict(
-            sheet_row=memo.sheet_row,
-            record_id=memo.record_id,
-            issuer_id=memo.issuer_id,
-            commentary_type=memo.commentary_type,
-            metric=metric,
-        )
         if screen_error is not None:
-            outcome = MetricOutcome(**base, status="error", rationale=screen_error)
+            outcome = MetricOutcome.for_row(
+                memo, metric, status="error", rationale=screen_error
+            )
         elif not relevance.get(metric):
-            outcome = MetricOutcome(
-                **base,
+            outcome = MetricOutcome.for_row(
+                memo,
+                metric,
                 status="skipped",
                 rationale="Memo lacks sufficient information for this metric.",
             )
@@ -238,13 +240,16 @@ def _process_row(
                 result = score_document(memo.text, agent.prompt, max_chars=max_chars)
             except Exception as exc:  # noqa: BLE001 - keep going on the next metric
                 log.append(f"    {metric}: error - {exc}")
-                outcome = MetricOutcome(**base, status="error", rationale=str(exc))
+                outcome = MetricOutcome.for_row(
+                    memo, metric, status="error", rationale=str(exc)
+                )
             else:
                 log.append(
                     f"    {metric}: {result.score:+d} ({result.confidence}) {result.rationale}"
                 )
-                outcome = MetricOutcome(
-                    **base,
+                outcome = MetricOutcome.for_row(
+                    memo,
+                    metric,
                     status="scored",
                     credit_name=result.credit_name,
                     score=result.score,
@@ -252,10 +257,144 @@ def _process_row(
                     evidence=result.evidence,
                     confidence=result.confidence,
                 )
-        outcomes.append(outcome)
         on_outcome(outcome)
 
-    return outcomes, log
+    return log
+
+
+class _ScoringRun:
+    """Orchestrates one scoring run: workers, durability, checkpointing.
+
+    Every outcome goes through :meth:`record`, which is the single point where
+    a result becomes durable. That keeps the progress CSV and the workbook from
+    diverging -- anything in one is destined for the other.
+    """
+
+    def __init__(
+        self,
+        args: argparse.Namespace,
+        agents: dict[str, Agent],
+        memos: list[MemoRow],
+    ) -> None:
+        self.args = args
+        self.agents = agents
+        self.memos = memos
+        self.run_id = uuid4().hex[:12]
+        self.run_time = datetime.now(timezone.utc)
+        self.progress_csv = args.progress_csv or DEFAULT_PROGRESS_CSV
+        self.workers = max(1, args.workers)
+        self.summaries = {name: agent.summary for name, agent in agents.items()}
+
+        self._lock = threading.Lock()
+        self._by_row: dict[int, list[MetricOutcome]] = defaultdict(list)
+        self._unflushed: list[MetricOutcome] = []
+        self._detail_reset_done = False
+
+    def record(self, outcome: MetricOutcome) -> None:
+        """Persist one outcome. Called from worker threads."""
+        with self._lock:
+            self._by_row[outcome.sheet_row].append(outcome)
+            self._unflushed.append(outcome)
+            append_progress(
+                self.progress_csv,
+                [outcome],
+                run_id=self.run_id,
+                run_time=self.run_time,
+            )
+
+    def flush(self) -> int:
+        """Write outcomes recorded since the last flush. Main thread only."""
+        with self._lock:
+            pending, self._unflushed = self._unflushed, []
+        if not pending:
+            return 0
+        pending.sort(key=lambda o: (o.sheet_row, o.metric))
+        try:
+            write_results(
+                self.args.workbook,
+                pending,
+                run_id=self.run_id,
+                run_time=self.run_time,
+                sheet=self.args.sheet,
+                reset_detail=not self._detail_reset_done,
+            )
+        except Exception:
+            with self._lock:  # keep them queued for the next attempt
+                self._unflushed = pending + self._unflushed
+            raise
+        self._detail_reset_done = True
+        return len(pending)
+
+    def counts(self) -> Counter:
+        with self._lock:
+            return Counter(o.status for row in self._by_row.values() for o in row)
+
+    def rows_touched(self) -> int:
+        with self._lock:
+            return len(self._by_row)
+
+    def _fill_row_errors(self, memo: MemoRow, exc: Exception) -> None:
+        """Record errors for metrics a failed row never reported."""
+        with self._lock:
+            recorded = {o.metric for o in self._by_row.get(memo.sheet_row, [])}
+        for metric in self.agents:
+            if metric not in recorded:
+                self.record(
+                    MetricOutcome.for_row(memo, metric, status="error", rationale=str(exc))
+                )
+
+    def _checkpoint(self, done: int) -> None:
+        try:
+            written = self.flush()
+        except PermissionError:
+            print(
+                "  -- checkpoint deferred: workbook is open elsewhere "
+                f"(results still going to {self.progress_csv})",
+                file=sys.stderr,
+            )
+        except Exception as exc:  # noqa: BLE001 - progress CSV still holds it
+            print(f"  -- checkpoint failed: {exc}", file=sys.stderr)
+        else:
+            print(f"  -- checkpoint: {written} results written ({done} rows done)")
+
+    def execute(self) -> bool:
+        """Run every memo. Returns True if interrupted."""
+        pool = ThreadPoolExecutor(max_workers=self.workers)
+        futures = {
+            pool.submit(
+                _process_row,
+                memo,
+                self.agents,
+                self.summaries,
+                no_screen=self.args.no_screen,
+                max_chars=self.args.max_chars,
+                on_outcome=self.record,
+            ): memo
+            for memo in self.memos
+        }
+        done = 0
+        try:
+            for future in as_completed(futures):
+                memo = futures[future]
+                try:
+                    log = future.result()
+                except Exception as exc:  # noqa: BLE001 - one bad row must not kill the run
+                    log = [f"  row failed: {exc}"]
+                    self._fill_row_errors(memo, exc)
+                done += 1
+                print(f"\n[{done}/{len(self.memos)}] row {memo.sheet_row} (id {memo.record_id})")
+                for line in log:
+                    print(line)
+                if self.args.checkpoint_every > 0 and done % self.args.checkpoint_every == 0:
+                    self._checkpoint(done)
+        except KeyboardInterrupt:
+            # Drop everything still queued; rows already running will finish.
+            print("\ninterrupted - cancelling queued rows, saving what finished...",
+                  file=sys.stderr)
+            pool.shutdown(wait=False, cancel_futures=True)
+            return True
+        pool.shutdown(wait=True)
+        return False
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -341,108 +480,37 @@ def _run(args: argparse.Namespace) -> int:
     if effort:
         print(f"reasoning effort: {effort}")
 
-    workers = max(1, args.workers)
-    progress_csv = args.progress_csv or DEFAULT_PROGRESS_CSV
-    print(f"workers:  {workers}")
-    print(f"progress: {progress_csv}")
+    run = _ScoringRun(args, agents, memos)
+    print(f"workers:  {run.workers}")
+    print(f"run id:   {run.run_id}")
+    print(f"progress: {run.progress_csv}")
 
-    summaries = {name: agent.summary for name, agent in agents.items()}
-    results: dict[int, list[MetricOutcome]] = {}
-
-    def record(outcome: MetricOutcome) -> None:
-        with _progress_lock:
-            append_progress(progress_csv, [outcome])
-
-    def ordered() -> list[MetricOutcome]:
-        return [o for row in sorted(results) for o in results[row]]
-
-    def flush() -> None:
-        write_results(args.workbook, ordered(), sheet=args.sheet)
-
-    interrupted = False
-    done = 0
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {
-            pool.submit(
-                _process_row,
-                memo,
-                agents,
-                summaries,
-                no_screen=args.no_screen,
-                max_chars=args.max_chars,
-                on_outcome=record,
-            ): memo
-            for memo in memos
-        }
-        try:
-            for future in as_completed(futures):
-                memo = futures[future]
-                try:
-                    row_outcomes, log = future.result()
-                except Exception as exc:  # noqa: BLE001 - one bad row must not kill the run
-                    log = [f"  row failed: {exc}"]
-                    row_outcomes = [
-                        MetricOutcome(
-                            sheet_row=memo.sheet_row,
-                            record_id=memo.record_id,
-                            issuer_id=memo.issuer_id,
-                            commentary_type=memo.commentary_type,
-                            metric=metric,
-                            status="error",
-                            rationale=str(exc),
-                        )
-                        for metric in agents
-                    ]
-                    for outcome in row_outcomes:
-                        record(outcome)
-                results[memo.sheet_row] = row_outcomes
-                done += 1
-                print(f"\n[{done}/{len(memos)}] row {memo.sheet_row} (id {memo.record_id})")
-                for line in log:
-                    print(line)
-                if args.checkpoint_every > 0 and done % args.checkpoint_every == 0:
-                    try:
-                        flush()
-                        print(f"  -- checkpoint: {done} rows written to the workbook")
-                    except PermissionError:
-                        print(
-                            "  -- checkpoint skipped: workbook is open elsewhere "
-                            f"(results still going to {progress_csv})",
-                            file=sys.stderr,
-                        )
-                    except Exception as exc:  # noqa: BLE001 - progress CSV still holds it
-                        print(f"  -- checkpoint failed: {exc}", file=sys.stderr)
-        except KeyboardInterrupt:
-            interrupted = True
-            print("\ninterrupted - saving completed rows...", file=sys.stderr)
-            for future in futures:
-                future.cancel()
-
-    counts = Counter(o.status for o in ordered())
+    interrupted = run.execute()
 
     try:
-        flush()
+        run.flush()
     except PermissionError:
         print(
             f"\nerror: cannot write {args.workbook.name} - it is open in another "
-            f"program. Results are safe in {progress_csv}.",
+            f"program. Every result is safe in {run.progress_csv}.",
             file=sys.stderr,
         )
         return 1
     except Exception as exc:  # noqa: BLE001 - CLI boundary: report cleanly, no traceback
         print(
-            f"\nerror: could not write results: {exc}. Results are safe in "
-            f"{progress_csv}.",
+            f"\nerror: could not write results: {exc}. Every result is safe in "
+            f"{run.progress_csv}.",
             file=sys.stderr,
         )
         return 1
 
+    counts = run.counts()
     print(
         f"\nscored {counts['scored']}, skipped {counts['skipped']}, "
-        f"errored {counts['error']} across {len(results)} rows"
+        f"errored {counts['error']} across {run.rows_touched()} rows"
     )
     print(f"wrote results to {args.workbook}")
-    print(f"per-agent log: {progress_csv}")
+    print(f"per-agent log: {run.progress_csv} (run id {run.run_id})")
     return 1 if interrupted else 0
 
 

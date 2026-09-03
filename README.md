@@ -23,6 +23,7 @@ content-scoring-agent/
     AgentDefiitions/      # one .txt per metric; file stem == workbook column name
   out/                    # generated progress.csv / scores.csv (git-ignored)
   src/
+    config.py             # .env loading and typed env-var helpers (no Azure deps)
     agent_defs.py         # load agent prompt files, normalise their placeholders
     excel_source.py       # read commentary rows, flatten notes HTML to text
     screener.py           # one call per memo -> which metrics are scorable
@@ -65,9 +66,10 @@ only genuine placeholders reach the model.
    instructions.
 4. **Write back** ([src/excel_writer.py](src/excel_writer.py)) — the integer
    score goes into the memo's own row under the matching metric column;
-   screened-out metrics get `SKIPPED`. An `agent_scores_detail` sheet carries
-   the rationale, evidence, and confidence behind every score. Rows the run did
-   not touch are left exactly as they were.
+   metrics with no score get a short marker (`SKIPPED` or `ERROR`) so the
+   column keeps a small, filterable vocabulary. An `agent_scores_detail` sheet
+   carries the rationale, evidence, and confidence — including the reason
+   behind any `ERROR`. Rows the run did not touch are left exactly as they were.
 
 Rows are processed **concurrently** (`--workers`, default 5). Each worker screens
 one memo and then runs that memo's surviving agents, so the worker count is the
@@ -83,10 +85,18 @@ produced rather than only at the end:
 | `out/progress.csv` | after **every single agent**, append-only | negligible |
 | The workbook | every `--checkpoint-every` rows (default 25) and at the end | ~0.8s per write |
 
-A workbook round-trip costs about 0.8 seconds, so writing it after every agent
+A workbook round-trip costs about a second, so writing it after every agent
 would take longer than the scoring itself. The append-only CSV gives per-agent
-durability; the workbook is refreshed periodically. If the workbook cannot be
-written, the CSV still holds every result.
+durability; the workbook is refreshed periodically. Each flush writes only the
+results recorded since the last one, so checkpoint cost stays flat instead of
+growing with the run.
+
+Every result is persisted through a single code path, so the CSV and the
+workbook cannot disagree — anything in one is destined for the other. Each run
+stamps a `run_id` and a single `run_time` identically in both, so results can be
+matched across them and a run can be isolated in the CSV, which accumulates
+across runs. If the CSV was written by an older version with different columns,
+it is moved aside rather than appended to with mismatched fields.
 
 Other safeguards:
 
@@ -94,13 +104,16 @@ Other safeguards:
   happen on the main thread.
 - **Atomic saves.** The workbook is written to a temp file and swapped in with
   an atomic replace, so an interrupted save cannot truncate it.
-- **Non-blocking write lock.** A `<workbook>.lock` file is claimed for the whole
-  run. A second run fails immediately with a clear message instead of queueing
-  behind the first and appearing to hang. If a run is killed hard, delete the
-  stale lock file.
+- **Non-blocking write lock.** A `<workbook>.lock` file carries an OS-level
+  exclusive lock for the run. A second run fails immediately instead of queuing
+  behind the first and appearing to hang. Because the lock lives in the kernel
+  rather than in the file's existence, a killed run cannot leave a stale lock
+  that blocks future runs.
 - **Locked-file retries.** If Excel is holding the workbook, saves retry a few
-  times with backoff and then give up gracefully rather than waiting forever.
-- **Ctrl+C** stops scheduling new rows and saves everything completed so far.
+  times with backoff and then defer; the run continues and the results stay in
+  the CSV.
+- **Ctrl+C** cancels everything still queued and saves what finished. Rows
+  already in flight (at most `--workers`) run to completion first.
 
 ## Model parameters
 
@@ -147,6 +160,10 @@ az login   # Azure AD authentication; no API key required
 | `AZURE_AI_API_VERSION` | no | Defaults to `2024-10-21` |
 | `AZURE_AI_REASONING_EFFORT` | no | Reasoning effort for reasoning deployments; overridden by `--reasoning-effort` |
 | `SCORING_WORKERS` | no | Rows scored concurrently; overridden by `--workers` |
+| `SCORING_CHECKPOINT_EVERY` | no | Rows between workbook flushes; overridden by `--checkpoint-every` |
+
+Persistent tuning knobs are configurable here; per-invocation slicing
+(`--limit`, `--skip`) is CLI-only by design.
 
 ## Usage — Excel workbook
 
@@ -225,6 +242,8 @@ python score_pdf.py input.pdf --dry-run
 | `score`       | Integer score from -3 to 3                       |
 | `source_file` | Path of the scored PDF                           |
 | `rationale`   | One-sentence explanation from the model          |
+| `evidence`    | Short quote or paraphrase supporting the score   |
+| `confidence`  | High / Medium / Low                              |
 
 ### Output columns
 
@@ -232,7 +251,8 @@ python score_pdf.py input.pdf --dry-run
 
 | Column | Meaning |
 | ------ | ------- |
-| `run_time` | UTC ISO-8601 timestamp |
+| `run_id` | Identifies the run; the CSV accumulates across runs |
+| `run_time` | UTC ISO-8601 timestamp, identical for every result in a run |
 | `sheet_row` | Row in the source worksheet |
 | `id`, `issuerid`, `commentary_type` | Copied from the source row |
 | `credit_name` | Name the model identified in the memo (`Unknown` if the memo names none) |
@@ -242,13 +262,13 @@ python score_pdf.py input.pdf --dry-run
 | `rationale`, `evidence`, `confidence` | The agent's justification |
 
 The score columns in the main sheet hold the integer score, `SKIPPED`, or
-`ERROR: …`.
+`ERROR`; the reason behind an `ERROR` is on the detail sheet.
 
 ## Notes
 
-- The `agent_scores_detail` sheet is **rebuilt on every write**, so it reflects
-  the most recent run only. The score columns themselves accumulate across runs,
-  and `out/progress.csv` appends across runs.
+- The `agent_scores_detail` sheet is **reset at the start of each run** and
+  appended to as the run progresses, so it reflects the most recent run only.
+  The score columns accumulate across runs, as does `out/progress.csv`.
 - Memos frequently do not name their issuer, so `credit_name` is often
   `Unknown`. Only `issuerid` is available in the sheet; mapping it to a real
   name would need a lookup table.

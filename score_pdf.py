@@ -143,6 +143,8 @@ def main(argv: list[str] | None = None) -> int:
         score=result.score,
         source_file=args.input_pdf,
         rationale=result.rationale,
+        evidence=result.evidence,
+        confidence=result.confidence,
         csv_path=args.out,
     )
     print(f"wrote score to {csv_path}")

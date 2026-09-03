@@ -24,7 +24,8 @@ import json
 import os
 from dataclasses import dataclass
 from functools import lru_cache
-from pathlib import Path
+
+from .config import env_str, load_env
 
 # Hard bounds for the score the model is allowed to return.
 SCORE_MIN = -3
@@ -81,20 +82,6 @@ class ScoreResult:
     confidence: str = ""
 
 
-def load_env() -> None:
-    """Load a repo/folder ``.env`` so the Foundry settings are available."""
-    try:
-        from dotenv import load_dotenv
-    except Exception:
-        return
-    here = Path(__file__).resolve()
-    for parent in [here.parent, *here.parents]:
-        candidate = parent / ".env"
-        if candidate.exists():
-            load_dotenv(candidate, override=False)
-            return
-
-
 @lru_cache(maxsize=1)
 def get_client():
     """Create (once) an ``AzureOpenAI`` client against the Foundry endpoint."""
@@ -145,10 +132,8 @@ def get_deployment() -> str:
     return deployment
 
 
-# Effort levels exist only on reasoning deployments and vary by model; the API
-# is the authority, so this is not validated locally.
-REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
-
+# Effort levels vary by deployment, so the API is the authority -- a value the
+# model rejects surfaces as an error rather than being validated away here.
 _reasoning_effort: str | None = None
 
 
@@ -161,13 +146,23 @@ def set_reasoning_effort(value: str | None) -> None:
 def get_reasoning_effort() -> str | None:
     if _reasoning_effort is not None:
         return _reasoning_effort
-    load_env()
-    return os.environ.get("AZURE_AI_REASONING_EFFORT", "").strip() or None
+    return env_str("AZURE_AI_REASONING_EFFORT")
 
 
 # Tuning knobs a given deployment may not accept; dropped once the API says so.
 _TUNABLE_PARAMS = ("temperature", "reasoning_effort")
 _unsupported_params: set[str] = set()
+
+
+def _rejected_param_name(exc: Exception) -> str | None:
+    """The parameter the API blamed, from its structured error body."""
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        error = body.get("error") if isinstance(body.get("error"), dict) else body
+        param = error.get("param") if isinstance(error, dict) else None
+        if isinstance(param, str) and param:
+            return param
+    return None
 
 
 def _droppable_param(exc: Exception, kwargs: dict) -> str | None:
@@ -177,13 +172,17 @@ def _droppable_param(exc: Exception, kwargs: dict) -> str | None:
     asked for an invalid value" (re-raise, so a bad --reasoning-effort is not
     silently downgraded to the model default).
     """
-    message = str(exc)
-    lowered = message.lower()
+    lowered = str(exc).lower()
     unrecognized = "unrecognized request argument" in lowered
     default_only = "only the default" in lowered and "is supported" in lowered
     if not (unrecognized or default_only):
         return None
-    return next((p for p in _TUNABLE_PARAMS if p in kwargs and p in message), None)
+
+    blamed = _rejected_param_name(exc)
+    if blamed in _TUNABLE_PARAMS and blamed in kwargs:
+        return blamed
+    # Older API versions omit the param field; fall back to naming the knob.
+    return next((p for p in _TUNABLE_PARAMS if p in kwargs and p in str(exc)), None)
 
 
 def chat_completion(**kwargs):
@@ -194,7 +193,8 @@ def chat_completion(**kwargs):
     for name in _unsupported_params:
         kwargs.pop(name, None)
 
-    while True:
+    # Each pass removes at most one knob, so this cannot spin.
+    for _ in range(len(_TUNABLE_PARAMS) + 1):
         try:
             return get_client().chat.completions.create(**kwargs)
         except Exception as exc:  # noqa: BLE001 - inspect the message, re-raise anything else
@@ -203,6 +203,7 @@ def chat_completion(**kwargs):
                 raise
             _unsupported_params.add(name)
             kwargs.pop(name, None)
+    return get_client().chat.completions.create(**kwargs)
 
 
 # Neutral stand-in used when no Credit Name is supplied at run time, so the

@@ -12,7 +12,16 @@ import csv
 from datetime import datetime, timezone
 from pathlib import Path
 
-FIELDNAMES = ["run_time", "agent_name", "credit_name", "score", "source_file", "rationale"]
+FIELDNAMES = [
+    "run_time",
+    "agent_name",
+    "credit_name",
+    "score",
+    "source_file",
+    "rationale",
+    "evidence",
+    "confidence",
+]
 
 
 def default_csv_path() -> Path:
@@ -28,6 +37,8 @@ def append_score(
     score: int,
     source_file: str | Path = "",
     rationale: str = "",
+    evidence: str = "",
+    confidence: str = "",
     csv_path: Path | str | None = None,
     run_time: datetime | None = None,
 ) -> Path:
@@ -52,6 +63,8 @@ def append_score(
                 "score": score,
                 "source_file": str(source_file),
                 "rationale": rationale,
+                "evidence": evidence,
+                "confidence": confidence,
             }
         )
     return path
