@@ -1,1 +1,1 @@
-"""Credit sub-segment scorer package."""
+"""Content scoring agent package: score any text against a rubric."""

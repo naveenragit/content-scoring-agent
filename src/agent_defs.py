@@ -1,19 +1,19 @@
-"""Load scoring agent definitions from a folder of ``.txt`` prompt files.
+"""Load scoring agent definitions from a folder of Markdown files.
 
-Each file in ``samplefiles/AgentDefiitions`` is one agent: the file stem is the
-metric name (and matches a score column header in the workbook), and the file
-body is the scoring prompt -- persona, metric definition, task, -3..+3 rubric,
-and output format.
+Each ``*.md`` file in ``agents/`` is one agent. The file stem is the metric
+name -- and the workbook column its scores are written to. The file opens with
+a small front-matter block, followed by the instructions sent to the model:
 
-Those files use ``{{...}}`` braces for two different things:
+    ---
+    description: One sentence on what the metric measures.
+    score_min: 1
+    score_max: 5
+    ---
+    <instructions: role, metric, task, constraints, rubric>
 
-  * real run-time placeholders -- ``{{credit_name}}``, ``{{memo_text}}``,
-    ``{{tone}}``
-  * decorative emphasis around prose that is *not* a placeholder -- the persona
-    sentence and every rubric example
-
-``load_agents`` unwraps the decorative braces so only the real placeholders
-survive for ``src.scorer`` to fill.
+``templates/agent_instructions.template.md`` is the template to copy. Every
+``[[TOKEN]]`` in it must be replaced; a file that still contains one is
+rejected, so a half-finished copy can never reach the model.
 """
 
 from __future__ import annotations
@@ -22,97 +22,110 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-DEFAULT_AGENT_DIR = Path(__file__).resolve().parent.parent / "samplefiles" / "AgentDefiitions"
+DEFAULT_AGENT_DIR = Path(__file__).resolve().parent.parent / "agents"
 
-# Placeholders the scorer fills at run time; everything else in {{ }} is prose.
-_REAL_PLACEHOLDERS = {"credit_name", "memo_text", "tone"}
+REQUIRED_KEYS = ("description", "score_min", "score_max")
 
-_BRACED = re.compile(r"\{\{(.*?)\}\}", re.DOTALL)
-_TONE_LABEL = re.compile(r"\{\{tone\}\}\s*:\s*")
-_METRIC_LINE = re.compile(r"^\s*Metric:\s*(.+)$", re.MULTILINE)
-# The persona placeholder is written as "You are a {{You are a ...}}", so
-# unwrapping it leaves the lead-in stuttered.
-_STUTTERED_PERSONA = re.compile(r"\bYou are an?\s+(?=You are an?\b)", re.IGNORECASE)
-
-_DEFAULT_TONE = "objective, analytical, and evidence-based"
+# Unfilled template tokens, or run-time placeholders nothing will ever fill.
+_UNFILLED = re.compile(r"\[\[.*?\]\]|\{\{.*?\}\}", re.DOTALL)
 
 
 @dataclass(frozen=True)
 class Agent:
-    """One scoring agent: a metric name and the prompt that scores it."""
+    """One scoring agent: a metric, its score range, and its instructions."""
 
     name: str
     prompt: str
-    summary: str
+    description: str
+    score_min: int
+    score_max: int
     source_file: Path
 
 
-def _unwrap_decorative_braces(text: str) -> str:
-    """Drop ``{{ }}`` around prose, keep the real run-time placeholders."""
+def _parse_front_matter(text: str, path: Path) -> tuple[dict[str, str], str]:
+    """Split ``text`` into its ``key: value`` front matter and the body."""
+    lines = text.split("\n")
+    if lines[0].strip() != "---":
+        raise ValueError(f"{path.name}: must start with a '---' front-matter block")
+    end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+    if end is None:
+        raise ValueError(f"{path.name}: front-matter block is never closed with '---'")
 
-    def repl(match: re.Match[str]) -> str:
-        inner = match.group(1)
-        return match.group(0) if inner.strip() in _REAL_PLACEHOLDERS else inner.strip()
+    meta: dict[str, str] = {}
+    for line in lines[1:end]:
+        if not line.strip():
+            continue
+        key, sep, value = line.partition(":")
+        if not sep:
+            raise ValueError(f"{path.name}: front-matter line is not 'key: value': {line!r}")
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]
+        meta[key.strip()] = value
+    return meta, "\n".join(lines[end + 1 :]).strip()
 
-    return _STUTTERED_PERSONA.sub("", _BRACED.sub(repl, text))
 
+def load_agent(path: Path | str) -> Agent:
+    """Load and validate one agent definition file."""
+    path = Path(path)
+    # utf-8-sig drops a BOM; text-mode reads already turn CRLF into LF.
+    text = path.read_text(encoding="utf-8-sig")
 
-def _resolve_tone(text: str, tone: str) -> str:
-    # "Tone ... should be {{tone}}: objective, analytical..." already names the
-    # tone after the colon, so drop the placeholder rather than duplicating it.
-    text = _TONE_LABEL.sub("", text)
-    return text.replace("{{tone}}", tone)
+    leftover = _UNFILLED.findall(text)
+    if leftover:
+        example = " ".join(leftover[0].split())[:60]
+        raise ValueError(
+            f"{path.name}: {len(leftover)} unfilled template token(s) remain, "
+            f"e.g. {example}"
+        )
 
+    meta, body = _parse_front_matter(text, path)
+    missing = [k for k in REQUIRED_KEYS if not meta.get(k)]
+    if missing:
+        raise ValueError(f"{path.name}: front matter is missing {', '.join(missing)}")
+    try:
+        low, high = int(meta["score_min"]), int(meta["score_max"])
+    except ValueError:
+        raise ValueError(f"{path.name}: score_min and score_max must be integers") from None
+    if low >= high:
+        raise ValueError(f"{path.name}: score_min ({low}) must be below score_max ({high})")
+    if not body:
+        raise ValueError(f"{path.name}: no instructions after the front matter")
 
-def _extract_summary(text: str, name: str) -> str:
-    """One-line description of the metric, used by the relevance screener."""
-    match = _METRIC_LINE.search(text)
-    if not match:
-        return name
-    line = re.sub(r"\s+", " ", match.group(1)).strip()
-    # Rubric details follow the em dash; the lead-in sentence is enough.
-    head = re.split(r"\s+Relevant dimensions include:", line, maxsplit=1)[0]
-    return head[:400].strip()
+    return Agent(
+        name=path.stem.strip(),
+        prompt=body,
+        description=meta["description"],
+        score_min=low,
+        score_max=high,
+        source_file=path,
+    )
 
 
 def load_agents(
     agent_dir: Path | str | None = None,
     *,
     only: list[str] | None = None,
-    tone: str = _DEFAULT_TONE,
 ) -> dict[str, Agent]:
-    """Load every ``*.txt`` agent definition, keyed by metric name (file stem).
+    """Load agent definitions keyed by metric name (file stem).
 
-    ``only`` restricts the result to the named metrics, in that order.
+    ``only`` restricts the result to the named metrics, in that order. Only the
+    selected files are parsed, so a broken file elsewhere in the folder cannot
+    block unrelated metrics.
     """
     directory = Path(agent_dir) if agent_dir is not None else DEFAULT_AGENT_DIR
     if not directory.is_dir():
         raise FileNotFoundError(f"Agent definitions folder not found: {directory}")
 
-    agents: dict[str, Agent] = {}
-    for path in sorted(directory.glob("*.txt")):
-        raw = path.read_text(encoding="utf-8-sig").strip()
-        if not raw:
-            continue
-        prompt = _resolve_tone(_unwrap_decorative_braces(raw), tone)
-        name = path.stem.strip()
-        agents[name] = Agent(
-            name=name,
-            prompt=prompt,
-            summary=_extract_summary(raw, name),
-            source_file=path,
-        )
+    paths = {p.stem.strip(): p for p in sorted(directory.glob("*.md"))}
+    if not paths:
+        raise FileNotFoundError(f"No agent definitions (*.md) found in {directory}")
 
-    if not agents:
-        raise FileNotFoundError(f"No agent definitions (*.txt) found in {directory}")
-
-    if only is None:
-        return agents
-
-    missing = [m for m in only if m not in agents]
+    names = list(paths) if only is None else only
+    missing = [m for m in names if m not in paths]
     if missing:
         raise KeyError(
             f"No agent definition for: {', '.join(missing)}. "
-            f"Available: {', '.join(sorted(agents))}"
+            f"Available: {', '.join(paths)}"
         )
-    return {m: agents[m] for m in only}
+    return {m: load_agent(paths[m]) for m in names}

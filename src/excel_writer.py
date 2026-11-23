@@ -1,10 +1,11 @@
-"""Write scores back into the scoring workbook, in place.
+"""Write scores back into the workbook, in place.
 
 Two things are written:
 
-  * the integer score into the matching metric column of the memo's own row,
-    or a short marker (``SKIPPED`` / ``ERROR``) when no score was produced
-  * one row per (memo, metric) on a detail sheet carrying the rationale,
+  * the integer score into the matching metric column of the row's own sheet
+    row, or a short marker (``SKIPPED`` / ``ERROR``) when no score was
+    produced. A metric with no column yet gets one appended to the header.
+  * one row per (row, metric) on a detail sheet carrying the rationale,
     evidence and confidence the score columns have no room for
 
 Only the outcomes handed to each call are written, so checkpointing stays
@@ -24,15 +25,16 @@ from __future__ import annotations
 
 import csv
 import os
-import sys
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Protocol
 
 import openpyxl
+
+from .csv_store import excel_safe, needs_header
 
 DETAIL_SHEET_NAME = "agent_scores_detail"
 SKIPPED_MARKER = "SKIPPED"
@@ -47,9 +49,6 @@ DETAIL_HEADERS = [
     "run_time",
     "sheet_row",
     "id",
-    "issuerid",
-    "commentary_type",
-    "credit_name",
     "metric",
     "status",
     "score",
@@ -63,25 +62,20 @@ _MAX_CELL_CHARS = 32767
 
 
 class SourceRow(Protocol):
-    """The subset of a memo row an outcome needs to identify itself."""
+    """The subset of a source row an outcome needs to identify itself."""
 
     sheet_row: int
     record_id: str
-    issuer_id: str
-    commentary_type: str
 
 
 @dataclass
 class MetricOutcome:
-    """One agent's verdict on one memo."""
+    """One agent's verdict on one row."""
 
     sheet_row: int
     record_id: str
-    issuer_id: str
-    commentary_type: str
     metric: str
     status: str  # "scored", "skipped", or "error"
-    credit_name: str = ""
     score: int | None = None
     rationale: str = ""
     evidence: str = ""
@@ -94,7 +88,6 @@ class MetricOutcome:
         metric: str,
         *,
         status: str,
-        credit_name: str = "",
         score: int | None = None,
         rationale: str = "",
         evidence: str = "",
@@ -104,11 +97,8 @@ class MetricOutcome:
         return cls(
             sheet_row=row.sheet_row,
             record_id=row.record_id,
-            issuer_id=row.issuer_id,
-            commentary_type=row.commentary_type,
             metric=metric,
             status=status,
-            credit_name=credit_name,
             score=score,
             rationale=rationale,
             evidence=evidence,
@@ -121,14 +111,11 @@ def _clip(value: str) -> str:
 
 
 def _detail_row(outcome: MetricOutcome, run_id: str, when: str) -> list:
-    return [
+    row = [
         run_id,
         when,
         outcome.sheet_row,
         outcome.record_id,
-        outcome.issuer_id,
-        outcome.commentary_type,
-        outcome.credit_name,
         outcome.metric,
         outcome.status,
         outcome.score,
@@ -136,32 +123,11 @@ def _detail_row(outcome: MetricOutcome, run_id: str, when: str) -> list:
         _clip(outcome.evidence),
         outcome.confidence,
     ]
+    return [excel_safe(v) for v in row]
 
 
 # Paths whose header has been checked against DETAIL_HEADERS this process.
 _schema_checked: set[Path] = set()
-
-
-def _needs_header(path: Path) -> bool:
-    """Whether to write a header, rotating a file that predates the schema.
-
-    Appending today's columns under yesterday's header would silently misalign
-    every field, so an out-of-date file is moved aside instead.
-    """
-    if not path.exists() or path.stat().st_size == 0:
-        return True
-    with path.open(newline="", encoding="utf-8") as f:
-        existing = next(csv.reader(f), [])
-    if existing == DETAIL_HEADERS:
-        return False
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-    rotated = path.with_name(f"{path.stem}.{stamp}.old{path.suffix}")
-    path.rename(rotated)
-    print(
-        f"note: {path.name} used an older column set; moved it to {rotated.name}",
-        file=sys.stderr,
-    )
-    return True
 
 
 def append_progress(
@@ -184,7 +150,7 @@ def append_progress(
     if path in _schema_checked:
         write_header = False
     else:
-        write_header = _needs_header(path)
+        write_header = needs_header(path, DETAIL_HEADERS)
         _schema_checked.add(path)
     when = run_time.isoformat()
     with path.open("a", newline="", encoding="utf-8") as f:
@@ -325,11 +291,10 @@ def _write_once(
         ]
         column_of = {h: i + 1 for i, h in enumerate(headers) if h}
 
-        unknown = sorted({o.metric for o in outcomes if o.metric not in column_of})
-        if unknown:
-            raise KeyError(
-                f"No column in sheet '{ws.title}' for metric(s): {', '.join(unknown)}"
-            )
+        new_columns = [m for m in dict.fromkeys(o.metric for o in outcomes) if m not in column_of]
+        for metric in new_columns:
+            column_of[metric] = ws.max_column + 1
+            ws.cell(row=1, column=column_of[metric], value=metric)
 
         for outcome in outcomes:
             cell = ws.cell(row=outcome.sheet_row, column=column_of[outcome.metric])

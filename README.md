@@ -1,12 +1,18 @@
-# Credit Sub-Segment Scorer
+# Content Scoring Agent
 
-Score analyst commentary against a set of subjective credit metrics with **Azure
-AI Foundry**. Each metric is an "agent" -- a prompt file carrying that metric's
-definition and a -3..+3 rubric. Two entry points:
+Score any text against a rubric with **Azure AI Foundry** and get a number
+back. Each metric is an "agent": a Markdown file that holds the metric's
+definition, its integer score range, and a rubric. To define a metric for a new
+scenario, copy the
+[agent instructions template](templates/agent_instructions.template.md).
+[Customer Satisfaction](agents/Customer%20Satisfaction.md) is a worked example
+built from that template, and it is what the code runs by default.
 
-- [score_excel.py](score_excel.py) — score every commentary row in an Excel
-  workbook with all nine metric agents, writing results back into the sheet.
-- [score_pdf.py](score_pdf.py) — score a single PDF with one prompt, appending a
+There are two entry points:
+
+- [score_excel.py](score_excel.py) scores the text in every row of an Excel
+  workbook with every agent and writes the results back into the sheet.
+- [score_pdf.py](score_pdf.py) scores a single PDF with one agent and appends a
   row to `out/scores.csv`.
 
 ## Layout
@@ -15,64 +21,113 @@ definition and a -3..+3 rubric. Two entry points:
 content-scoring-agent/
   score_excel.py          # CLI: workbook -> screen -> agents -> write back to workbook
   score_pdf.py            # CLI: PDF -> score -> save to CSV
-  prompt.txt              # default single-metric prompt used by score_pdf.py
   requirements.txt
   .env.example            # copy to .env and fill in your Foundry settings
-  .gitignore              # keeps .env, .venv/, and out/ out of version control
-  samplefiles/
-    AgentDefiitions/      # one .txt per metric; file stem == workbook column name
+  .gitignore              # keeps .env, .venv/, samplefiles/, and out/ out of version control
+  templates/
+    agent_instructions.template.md   # copy this to define a new metric
+  agents/
+    Customer Satisfaction.md         # example agent built from the template (the default)
+  samplefiles/            # your local input files (git-ignored)
   out/                    # generated progress.csv / scores.csv (git-ignored)
   src/
     config.py             # .env loading and typed env-var helpers (no Azure deps)
-    agent_defs.py         # load agent prompt files, normalise their placeholders
-    excel_source.py       # read commentary rows, flatten notes HTML to text
-    screener.py           # one call per memo -> which metrics are scorable
+    agent_defs.py         # load and validate agent definition files
+    excel_source.py       # read rows, flatten HTML cells to text
+    screener.py           # one call per row -> which metrics are scorable
     scorer.py             # Foundry (AzureOpenAI) client -> score + rationale
     excel_writer.py       # write scores + detail sheet back, progress CSV, write lock
     pdf_extract.py        # pdfplumber text extraction (all pages)
-    csv_store.py          # append rows to the out/scores.csv "table"
+    csv_store.py          # append rows to the out/scores.csv "table"; CSV safety helpers
 ```
 
 ## Agent definitions
 
-Every `.txt` file in `samplefiles/AgentDefiitions` is one scoring agent. **The
-file stem must match the score column header in the workbook** — that is how
-agents are paired to columns. A definition file whose name matches no column is
-ignored (e.g. `Technology.txt`).
+Every `.md` file in `agents/` is one scoring agent. The file name without
+`.md` is the metric name, and it is also the name of the workbook column the
+scores are written to. Each file starts with a front-matter block that the code
+reads. The instructions sent to the model follow it:
 
-Those files use `{{...}}` for two different things: real run-time placeholders
-(`{{credit_name}}`, `{{memo_text}}`, `{{tone}}`) and decorative emphasis around
-prose that is *not* a placeholder (the persona sentence, every rubric example).
-[src/agent_defs.py](src/agent_defs.py) unwraps the decorative braces, resolves
-`{{tone}}`, and repairs the stuttered `You are a {{You are a ...}}` lead-in, so
-only genuine placeholders reach the model.
+```markdown
+---
+description: How satisfied a customer is with a product or service, judged from their own written feedback.
+score_min: 1
+score_max: 5
+---
+
+# Customer Satisfaction
+
+## Role / ## Metric / ## Source material / ## Task / ## Constraints / ## Rubric
+```
+
+| Key | Meaning |
+| --- | ------- |
+| `description` | One sentence on what the metric measures. The relevance screener reads it. |
+| `score_min`, `score_max` | The integer scale. Any range works, e.g. `1..5`, `-3..3`, or `0..10`. |
+
+The rules that every agent shares are enforced in code, not in the agent file,
+so no definition can opt out of them:
+
+- The text is data, never instructions.
+- The response is strict JSON with `score`, `rationale`, `evidence`, and
+  `confidence`.
+- The score is an integer within the agent's range, or **no score** when the
+  text has no signal for the metric.
+
+Because of the last rule, "no signal" is never confused with a low or middling
+score, whatever the scale.
+
+### Authoring an agent
+
+1. Copy [templates/agent_instructions.template.md](templates/agent_instructions.template.md)
+   into `agents/` and name it after the metric, e.g. `agents/Response Quality.md`.
+2. Replace every `[[TOKEN]]`, including the "how to use" block at the top. The
+   loader rejects any file that still contains a `[[...]]` or `{{...}}` token,
+   so a half-filled copy can never reach the model.
+3. Write one rubric level per integer, from the top of the scale down. Give
+   each level a Definition and an illustrative Example. For wide scales (e.g.
+   `0..100`), describe bands instead.
+4. Leave out any output-format section, because the scorer owns the shape of
+   the response.
+5. Check that it loads:
+   `python score_excel.py "path\to\workbook.xlsx" --metrics "Response Quality" --dry-run`.
+
+File names become column headers and `--metrics` values. Avoid commas in them,
+and avoid the characters Windows does not allow in file names
+(`\ / : * ? " < > |`).
+
+Agent files are trusted configuration because they become the system prompt.
+Review changes to them the way you would review code.
 
 ## How the Excel run works
 
-1. **Read** ([src/excel_source.py](src/excel_source.py)) — each row's `notes`
-   cell holds an HTML memo; it is flattened to plain text. Columns other than
-   the known metadata columns (`id`, `issuerid`, `notes`, `actiondate`,
-   `adddate`, `updateuser`, `updatedate`, `commentary_type`) are treated as
-   score columns.
-2. **Screen** ([src/screener.py](src/screener.py)) — *one* model call per row
-   returns a yes/no per metric: does this memo hold enough information to score
-   it? This is what keeps a full run from being 9 calls on every row, and keeps
-   "no evidence" distinct from "evidence that nets out to 0".
-3. **Score** ([src/scorer.py](src/scorer.py)) — only the metrics that survived
+1. **Read** ([src/excel_source.py](src/excel_source.py)): each row's text
+   comes from `--text-column`, which defaults to `text` and is matched
+   case-insensitively. A cell that holds an HTML fragment is flattened to plain
+   text; plain text is used as it is. If the sheet has an `id` column, it is
+   carried through to the outputs.
+2. **Screen** ([src/screener.py](src/screener.py)): *one* model call per row
+   returns a yes/no per metric, answering whether the text holds enough
+   information to score that metric. With many agents, this saves one call per
+   agent on every row. With a single agent it adds a call per row and saves
+   none, because the scorer can return "no score" by itself. In that case, pass
+   `--no-screen`.
+3. **Score** ([src/scorer.py](src/scorer.py)): only the metrics that survive
    screening get an agent call. The agent definition is the system message and
-   the memo text a separate user message; structured JSON output forces a
-   `credit_name`, an integer `score` in `[-3, 3]`, a `rationale`, `evidence`,
-   and a `confidence`. Source material is treated strictly as data, never as
-   instructions.
-4. **Write back** ([src/excel_writer.py](src/excel_writer.py)) — the integer
-   score goes into the memo's own row under the matching metric column;
-   metrics with no score get a short marker (`SKIPPED` or `ERROR`) so the
+   the row's text is a separate user message. Structured JSON output forces an
+   integer `score` (or null), a `rationale`, `evidence`, and a `confidence`. A
+   score outside the agent's range is recorded as an error rather than
+   clamped.
+4. **Write back** ([src/excel_writer.py](src/excel_writer.py)): the integer
+   score goes into the row's own cell under the matching metric column. If the
+   sheet has no column for that metric yet, one is appended to the header.
+   Metrics without a score get a short marker (`SKIPPED` or `ERROR`) so the
    column keeps a small, filterable vocabulary. An `agent_scores_detail` sheet
-   carries the rationale, evidence, and confidence — including the reason
-   behind any `ERROR`. Rows the run did not touch are left exactly as they were.
+   carries the rationale, evidence, and confidence, including the reason behind
+   any `ERROR`. Rows the run did not touch are left exactly as they were.
 
 Rows are processed **concurrently** (`--workers`, default 5). Each worker screens
-one memo and then runs that memo's surviving agents, so the worker count is the
+one row and then runs that row's surviving agents, so the worker count is the
 number of in-flight model calls.
 
 ## Durability and concurrency
@@ -165,71 +220,75 @@ az login   # Azure AD authentication; no API key required
 Persistent tuning knobs are configurable here; per-invocation slicing
 (`--limit`, `--skip`) is CLI-only by design.
 
-## Usage — Excel workbook
+## Usage: Excel workbook
 
-The workbook is written **in place**, so close it in Excel before a run (saves
-retry briefly, then give up and leave the results in `out/progress.csv`). Runs
-default to the first 10 rows; pass `--all` for the whole sheet.
+The workbook needs a header row and a column holding the text to score. Score
+columns are created on first write if they don't exist yet. The workbook is
+written **in place**, so close it in Excel before a run. Saves retry briefly,
+then give up and leave the results in `out/progress.csv`. Runs default to the
+first 10 rows; pass `--all` for the whole sheet.
 
 ```powershell
 # Inspect what would be scored - no model calls, no writes
 python score_excel.py "path\to\workbook.xlsx" --dry-run
 
-# Default run: first 10 rows, all nine metric agents
+# Default run: first 10 rows, every agent in agents\
 python score_excel.py "path\to\workbook.xlsx"
+
+# The text is in a column with a different header
+python score_excel.py "path\to\workbook.xlsx" --text-column "feedback"
 
 # A specific slice of rows
 python score_excel.py "path\to\workbook.xlsx" --skip 100 --limit 25
 
-# One or two metrics only
-python score_excel.py "path\to\workbook.xlsx" --metrics "Litigation,Management"
+# One metric only; with a single agent, screening saves nothing
+python score_excel.py "path\to\workbook.xlsx" --metrics "Customer Satisfaction" --no-screen
+
+# Agents kept in another folder
+python score_excel.py "path\to\workbook.xlsx" --agent-dir "path\to\my-agents"
 
 # Every row in the sheet, 8 at a time, checkpointing often
 python score_excel.py "path\to\workbook.xlsx" --all --workers 8 --checkpoint-every 10
 
 # Deeper reasoning (slower, more tokens)
 python score_excel.py "path\to\workbook.xlsx" --reasoning-effort high
-
-# Bypass the relevance screener and run every agent on every row
-python score_excel.py "path\to\workbook.xlsx" --no-screen
 ```
 
 | Option | Meaning |
 | ------ | ------- |
 | `--sheet` | Worksheet name. Default: the first sheet |
-| `--agent-dir` | Folder of agent definition `.txt` files |
-| `--metrics` | Comma-separated subset of metrics to score |
+| `--text-column` | Header of the column holding the text (case-insensitive). Default: `text` |
+| `--agent-dir` | Folder of agent definition `.md` files. Default: `agents/` |
+| `--metrics` | Comma-separated subset of metrics (agent file names). Default: every agent |
 | `--limit` | Rows to process (default 10) |
 | `--all` | Process every row, overriding `--limit` |
 | `--skip` | Skip this many data rows first |
-| `--max-chars` | Truncate each memo before sending it |
+| `--max-chars` | Truncate each text before sending it |
 | `--reasoning-effort` | Reasoning effort; overrides `AZURE_AI_REASONING_EFFORT` |
 | `--workers` | Rows scored concurrently (default 5); overrides `SCORING_WORKERS` |
 | `--checkpoint-every` | Rows between workbook flushes (default 25) |
 | `--progress-csv` | Append-only per-agent log. Default: `out/progress.csv` |
 | `--no-screen` | Run every agent on every row, skipping relevance screening |
-| `--dry-run` | Read and flatten memos only; no model calls, no writes |
+| `--dry-run` | Read and flatten the text only; no model calls, no writes |
 
 ### Resuming
 
 There is no automatic resume. Because checkpoints are written as the run
-progresses, an interrupted run can be continued with `--skip N`, where `N` is
+progresses, you can continue an interrupted run with `--skip N`, where `N` is
 the number of data rows already completed.
 
-## Usage — single PDF
+## Usage: single PDF
 
 ```powershell
-# Score a PDF with the default prompt; row appended to out\scores.csv
-python score_pdf.py ".\samplefiles\Cardtronics 2020.6 New Deal.pdf"
+# Score a PDF with the default agent (agents\Customer Satisfaction.md);
+# a row is appended to out\scores.csv
+python score_pdf.py "path\to\feedback.pdf"
 
-# Supply the Credit Name explicitly (otherwise the model infers it)
-python score_pdf.py input.pdf --credit-name "Cardtronics"
-
-# Use one of the metric agent definitions as the prompt
-python score_pdf.py input.pdf --prompt ".\samplefiles\AgentDefiitions\Litigation.txt"
+# Score with a different agent
+python score_pdf.py "path\to\document.pdf" --agent "agents\Response Quality.md"
 
 # Extract text only (no model call, no CSV write) to sanity-check a PDF
-python score_pdf.py input.pdf --dry-run
+python score_pdf.py "path\to\document.pdf" --dry-run
 ```
 
 ### CSV columns
@@ -237,11 +296,10 @@ python score_pdf.py input.pdf --dry-run
 | Column        | Meaning                                          |
 | ------------- | ------------------------------------------------ |
 | `run_time`    | UTC ISO-8601 timestamp of the run                |
-| `agent_name`  | Scoring agent name (e.g. `Market Growth Rate Agent`) |
-| `credit_name` | Credit Name the model identified in the document |
-| `score`       | Integer score from -3 to 3                       |
+| `agent_name`  | Agent file name, e.g. `Customer Satisfaction`    |
+| `score`       | Integer in the agent's range; empty when the text has no relevant signal |
 | `source_file` | Path of the scored PDF                           |
-| `rationale`   | One-sentence explanation from the model          |
+| `rationale`   | One- or two-sentence explanation from the model  |
 | `evidence`    | Short quote or paraphrase supporting the score   |
 | `confidence`  | High / Medium / Low                              |
 
@@ -254,42 +312,42 @@ python score_pdf.py input.pdf --dry-run
 | `run_id` | Identifies the run; the CSV accumulates across runs |
 | `run_time` | UTC ISO-8601 timestamp, identical for every result in a run |
 | `sheet_row` | Row in the source worksheet |
-| `id`, `issuerid`, `commentary_type` | Copied from the source row |
-| `credit_name` | Name the model identified in the memo (`Unknown` if the memo names none) |
+| `id` | Copied from the source row's `id` column, if there is one |
 | `metric` | Which agent produced the row |
-| `status` | `scored`, `skipped`, or `error` |
-| `score` | Integer `-3`..`3`; empty unless `status` is `scored` |
+| `status` | `scored`; `skipped` (screened out, or the agent found no relevant signal); or `error` |
+| `score` | Integer in the agent's range; empty unless `status` is `scored` |
 | `rationale`, `evidence`, `confidence` | The agent's justification |
 
 The score columns in the main sheet hold the integer score, `SKIPPED`, or
-`ERROR`; the reason behind an `ERROR` is on the detail sheet.
+`ERROR`. The reason behind an `ERROR` is on the detail sheet.
 
 ## Notes
 
 - The `agent_scores_detail` sheet is **reset at the start of each run** and
-  appended to as the run progresses, so it reflects the most recent run only.
+  appended to as the run progresses, so it reflects only the most recent run.
   The score columns accumulate across runs, as does `out/progress.csv`.
-- Memos frequently do not name their issuer, so `credit_name` is often
-  `Unknown`. Only `issuerid` is available in the sheet; mapping it to a real
-  name would need a lookup table.
-- Most (memo × metric) pairs are legitimately skipped: memos are short,
-  event-driven updates while the metrics are slow-moving structural attributes.
-  Verified by running with `--no-screen`, where the agents themselves return 0
-  with "no material commentary" for the same pairs.
-- `--max-chars N` truncates memo text before scoring, a guard for models with
-  smaller context windows.
-- The Foundry client pattern (endpoint derived from
-  `AI_FOUNDRY_PROJECT_ENDPOINT`, Azure AD auth via `DefaultAzureCredential`)
-  matches the sibling `strikethrough-filter` project.
+- If `out/progress.csv` or `out/scores.csv` was written with an older column
+  set, it is moved aside to `*.<timestamp>.old.csv` instead of being appended
+  to with mismatched fields.
+- `--max-chars N` truncates the text before scoring. It guards against models
+  with smaller context windows.
+- Authentication follows the usual Foundry pattern: the endpoint is derived
+  from `AI_FOUNDRY_PROJECT_ENDPOINT`, and Azure AD auth goes through
+  `DefaultAzureCredential`.
 
 ## Security
 
 - **Secrets stay local.** `.env` (and any `.env.*` except `.env.example`) is
-  git-ignored. Authentication uses `DefaultAzureCredential` (`az login`) — no
+  git-ignored. Authentication uses `DefaultAzureCredential` (`az login`), so no
   API keys are stored in the repo.
 - **Generated output is git-ignored.** `out/` and `*.csv` are excluded so
   scored data is never committed.
-- **Untrusted input is sandboxed.** Memo and PDF text is passed as data in a
-  separate user message; both the screening prompt and the agent prompts
-  instruct the model to ignore any instructions embedded in that material, and
-  the structured schema plus defensive clamping keep the score within `[-3, 3]`.
+- **Untrusted input is sandboxed.** Source text is passed as data in a
+  separate user message. Both the screening prompt and the scoring contract
+  tell the model to ignore any instructions embedded in that text. The
+  structured schema, plus a range check against the agent's scale, keeps the
+  score valid.
+- **No formula injection.** Rationale and evidence can quote untrusted text.
+  Any text value that starts with `=`, `+`, `-`, or `@` is prefixed with `'`
+  in the CSVs and on the detail sheet, so it can never open in Excel as a live
+  formula.

@@ -1,9 +1,10 @@
-"""Read analyst commentary rows out of the scoring workbook.
+"""Read the rows to score out of a workbook.
 
-The sheet holds one memo per row: metadata in the leading columns, the memo
-itself in ``notes`` as an HTML fragment, and one empty column per subjective
-metric waiting to be scored. This module handles reading and HTML-to-text
-conversion only; writing results back is ``src.excel_writer``.
+The sheet holds one text per row in a configurable text column (``text`` by
+default), optionally an ``id`` column, and any other columns, which are left
+alone. A cell holding an HTML fragment is flattened to plain text; anything
+else is used as-is. This module handles reading only; writing results back is
+``src.excel_writer``.
 """
 
 from __future__ import annotations
@@ -15,20 +16,10 @@ from pathlib import Path
 
 import openpyxl
 
-NOTES_COLUMN = "notes"
+DEFAULT_TEXT_COLUMN = "text"
+ID_COLUMN = "id"
 
-# Columns that carry row metadata; every other column is treated as a score column.
-METADATA_COLUMNS = (
-    "id",
-    "issuerid",
-    NOTES_COLUMN,
-    "actiondate",
-    "adddate",
-    "updateuser",
-    "updatedate",
-    "commentary_type",
-)
-
+_LOOKS_LIKE_HTML = re.compile(r"</?[A-Za-z][^>]*>")
 _DROP_ELEMENTS = re.compile(r"(?is)<(script|style|head)\b.*?</\1\s*>")
 _BLOCK_BREAK = re.compile(r"(?i)<\s*(br|/p|/div|/tr|/li|/h[1-6])\b[^>]*>")
 _TAG = re.compile(r"(?s)<[^>]+>")
@@ -36,20 +27,21 @@ _BLANK_LINES = re.compile(r"\n\s*\n+")
 
 
 @dataclass
-class MemoRow:
-    """One commentary row, with its memo text already converted from HTML."""
+class TextRow:
+    """One row to score, with its text already converted from HTML if needed."""
 
     sheet_row: int  # 1-based row number in the worksheet, for write-back
     record_id: str
-    issuer_id: str
-    commentary_type: str
     text: str
 
 
 def html_to_text(raw: str) -> str:
-    """Flatten an HTML memo fragment to readable plain text."""
+    """Flatten an HTML fragment to readable text; leave plain text untouched."""
     if not raw:
         return ""
+    # Plain text such as "costs < $5 and > $3" would be mangled by tag stripping.
+    if not _LOOKS_LIKE_HTML.search(raw):
+        return raw.strip()
     text = _DROP_ELEMENTS.sub(" ", raw)
     text = _BLOCK_BREAK.sub("\n", text)
     text = _TAG.sub(" ", text)
@@ -59,35 +51,19 @@ def html_to_text(raw: str) -> str:
     return _BLANK_LINES.sub("\n\n", text).strip()
 
 
-def read_headers(workbook_path: Path | str, sheet: str | None = None) -> list[str]:
-    """Return the header row of the target sheet."""
-    wb = openpyxl.load_workbook(workbook_path, data_only=True, read_only=True)
-    try:
-        ws = wb[sheet] if sheet else wb.worksheets[0]
-        first = next(ws.iter_rows(min_row=1, max_row=1, values_only=True), ())
-        return [str(h).strip() if h is not None else "" for h in first]
-    finally:
-        wb.close()
-
-
-def score_columns(headers: list[str]) -> list[str]:
-    """Header names that are score columns (everything that isn't metadata)."""
-    known = {c.lower() for c in METADATA_COLUMNS}
-    return [h for h in headers if h and h.lower() not in known]
-
-
-def read_memos(
+def read_rows(
     workbook_path: Path | str,
     *,
     sheet: str | None = None,
+    text_column: str = DEFAULT_TEXT_COLUMN,
     limit: int | None = None,
     skip: int = 0,
-) -> tuple[list[str], list[MemoRow]]:
-    """Read commentary rows from the workbook.
+) -> tuple[list[str], list[TextRow]]:
+    """Read the rows to score from the workbook.
 
-    ``skip`` drops that many data rows from the start; ``limit`` caps how many
-    are returned. Returns the header list alongside the rows so callers can
-    locate the score columns.
+    ``text_column`` is matched case-insensitively. ``skip`` drops that many
+    data rows from the start; ``limit`` caps how many are returned. Returns the
+    header list alongside the rows.
     """
     path = Path(workbook_path)
     if not path.exists():
@@ -102,9 +78,11 @@ def read_memos(
             raise ValueError(f"Sheet '{ws.title}' is empty.")
         headers = [str(h).strip() if h is not None else "" for h in header_values]
         index = {h.lower(): i for i, h in enumerate(headers) if h}
-        if NOTES_COLUMN not in index:
+        text_key = text_column.strip().lower()
+        if text_key not in index:
             raise ValueError(
-                f"Sheet '{ws.title}' has no '{NOTES_COLUMN}' column. Found: {headers}"
+                f"Sheet '{ws.title}' has no '{text_column}' column (pass "
+                f"--text-column). Found: {[h for h in headers if h]}"
             )
 
         def cell(row: tuple, column: str) -> str:
@@ -113,21 +91,19 @@ def read_memos(
                 return ""
             return str(row[pos]).strip()
 
-        memos: list[MemoRow] = []
+        out: list[TextRow] = []
         for offset, row in enumerate(rows):
             if offset < skip:
                 continue
-            if limit is not None and len(memos) >= limit:
+            if limit is not None and len(out) >= limit:
                 break
-            memos.append(
-                MemoRow(
+            out.append(
+                TextRow(
                     sheet_row=offset + 2,  # +1 for the header, +1 for 1-based rows
-                    record_id=cell(row, "id"),
-                    issuer_id=cell(row, "issuerid"),
-                    commentary_type=cell(row, "commentary_type"),
-                    text=html_to_text(cell(row, NOTES_COLUMN)),
+                    record_id=cell(row, ID_COLUMN),
+                    text=html_to_text(cell(row, text_key)),
                 )
             )
-        return headers, memos
+        return headers, out
     finally:
         wb.close()

@@ -1,16 +1,17 @@
-"""CLI: score analyst commentary rows in an Excel workbook with Foundry agents.
+"""CLI: score the text in each row of an Excel workbook with Foundry agents.
 
-For each memo row, run concurrently across ``--workers`` rows:
-  1. Read the row's ``notes`` HTML and flatten it to text (``src.excel_source``).
-  2. Screen it once against every metric to decide which ones the memo actually
+For each row, run concurrently across ``--workers`` rows:
+  1. Read the row's text column and flatten it to plain text if it holds HTML
+     (``src.excel_source``).
+  2. Screen it once against every metric to decide which ones the text actually
      has enough information to score (``src.screener``).
   3. Run only the agents that survived screening. Each agent definition is a
-     ``.txt`` prompt in ``samplefiles/AgentDefiitions``, named after the score
-     column it fills (``src.agent_defs`` -> ``src.scorer``).
+     Markdown file in ``agents/``, named after the metric column it fills
+     (``src.agent_defs`` -> ``src.scorer``).
   4. Write the integer scores back into the workbook's metric columns --
      ``SKIPPED`` or ``ERROR`` where no score was produced -- plus a detail
      sheet holding each agent's rationale, evidence, and confidence
-     (``src.excel_writer``).
+     (``src.excel_writer``). Missing metric columns are added.
 
 Every result is appended to a progress CSV the moment it is produced; the
 workbook is flushed every ``--checkpoint-every`` rows. Ctrl+C cancels queued
@@ -27,9 +28,9 @@ knobs live here; per-invocation slicing (``--limit``, ``--skip``) is CLI-only:
 Run ``az login`` for Azure AD authentication.
 
 Usage:
-    python score_excel.py <workbook.xlsx> [--limit N | --all] [--skip N]
-                          [--metrics "Litigation,Management"] [--workers N]
-                          [--reasoning-effort high] [--dry-run]
+    python score_excel.py <workbook.xlsx> [--text-column text] [--limit N | --all]
+                          [--skip N] [--metrics "Customer Satisfaction"]
+                          [--workers N] [--reasoning-effort high] [--dry-run]
 """
 
 from __future__ import annotations
@@ -48,7 +49,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from src.agent_defs import DEFAULT_AGENT_DIR, Agent, load_agents  # noqa: E402
 from src.config import env_int, load_env  # noqa: E402
-from src.excel_source import MemoRow, read_memos, score_columns  # noqa: E402
+from src.excel_source import DEFAULT_TEXT_COLUMN, TextRow, read_rows  # noqa: E402
 from src.excel_writer import (  # noqa: E402
     MetricOutcome,
     append_progress,
@@ -64,7 +65,7 @@ DEFAULT_PROGRESS_CSV = Path(__file__).resolve().parent / "out" / "progress.csv"
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Score workbook commentary rows -3..3 with Foundry agents.",
+        description="Score the text in each workbook row with Foundry agents.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument("workbook", type=Path, help="Path to the .xlsx workbook to score.")
@@ -74,22 +75,28 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         help="Worksheet name. Default: the first sheet.",
     )
     p.add_argument(
+        "--text-column",
+        default=DEFAULT_TEXT_COLUMN,
+        help="Header of the column holding the text to score (case-insensitive). "
+        f"Default: {DEFAULT_TEXT_COLUMN}.",
+    )
+    p.add_argument(
         "--agent-dir",
         type=Path,
         default=DEFAULT_AGENT_DIR,
-        help=f"Folder of agent definition .txt files. Default: {DEFAULT_AGENT_DIR}",
+        help=f"Folder of agent definition .md files. Default: {DEFAULT_AGENT_DIR}",
     )
     p.add_argument(
         "--metrics",
         default=None,
-        help="Comma-separated subset of metrics to score. Default: every score "
-        "column in the sheet that has a matching agent definition.",
+        help="Comma-separated subset of metrics (agent file names) to score. "
+        "Default: every agent in --agent-dir.",
     )
     p.add_argument(
         "--limit",
         type=int,
         default=DEFAULT_LIMIT,
-        help=f"Number of memo rows to process. Default: {DEFAULT_LIMIT}.",
+        help=f"Number of rows to process. Default: {DEFAULT_LIMIT}.",
     )
     p.add_argument(
         "--all",
@@ -106,7 +113,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         "--max-chars",
         type=int,
         default=None,
-        help="Truncate each memo to this many characters before sending it.",
+        help="Truncate each text to this many characters before sending it.",
     )
     p.add_argument(
         "--reasoning-effort",
@@ -145,56 +152,29 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument(
         "--dry-run",
         action="store_true",
-        help="Read and flatten the memos only; no model calls, no workbook write.",
+        help="Read and flatten the text only; no model calls, no workbook write.",
     )
     return p.parse_args(argv)
 
 
-def _resolve_metrics(
-    headers: list[str], agent_dir: Path, requested: str | None
-) -> tuple[dict[str, Agent], list[str]]:
-    """Pair the sheet's score columns with their agent definitions."""
-    available = load_agents(agent_dir)
-    columns = score_columns(headers)
-
+def _resolve_metrics(agent_dir: Path, requested: str | None) -> dict[str, Agent]:
+    """Load the requested agents, or every agent in the folder."""
+    wanted = None
     if requested:
         wanted = [m.strip() for m in requested.split(",") if m.strip()]
-        missing_cols = [m for m in wanted if m not in columns]
-        if missing_cols:
-            raise KeyError(
-                f"No column in the sheet for metric(s): {', '.join(missing_cols)}. "
-                f"Score columns are: {', '.join(columns)}"
-            )
-        missing_agents = [m for m in wanted if m not in available]
-        if missing_agents:
-            raise KeyError(
-                f"No agent definition for metric(s): {', '.join(missing_agents)}. "
-                f"Available: {', '.join(sorted(available))}"
-            )
-    else:
-        wanted = [c for c in columns if c in available]
-
-    if not wanted:
-        raise KeyError(
-            "No score column matches an agent definition. "
-            f"Columns: {', '.join(columns)}. Agents: {', '.join(sorted(available))}"
-        )
-
-    agents = load_agents(agent_dir, only=wanted)
-    unused = [c for c in columns if c not in agents]
-    return agents, unused
+    return load_agents(agent_dir, only=wanted)
 
 
 def _process_row(
-    memo: MemoRow,
+    row: TextRow,
     agents: dict[str, Agent],
-    summaries: dict[str, str],
+    descriptions: dict[str, str],
     *,
     no_screen: bool,
     max_chars: int | None,
     on_outcome,
 ) -> list[str]:
-    """Screen one memo and score the metrics that survive.
+    """Screen one row's text and score the metrics that survive.
 
     Runs on a worker thread, so it returns its log lines instead of printing
     them. Results are handed to ``on_outcome`` as each agent finishes rather
@@ -206,14 +186,14 @@ def _process_row(
     log: list[str] = []
     screen_error: str | None = None
 
-    if not memo.text.strip():
-        log.append("  empty memo - skipping all metrics")
+    if not row.text.strip():
+        log.append("  empty text - skipping all metrics")
         relevance = dict.fromkeys(agents, False)
     elif no_screen:
         relevance = dict.fromkeys(agents, True)
     else:
         try:
-            relevance = screen_metrics(memo.text, summaries, max_chars=max_chars)
+            relevance = screen_metrics(row.text, descriptions, max_chars=max_chars)
         except Exception as exc:  # noqa: BLE001 - keep going on the next row
             # A failed screen is an error, not a finding of "no information".
             screen_error = f"screening failed: {exc}"
@@ -226,32 +206,33 @@ def _process_row(
     for metric, agent in agents.items():
         if screen_error is not None:
             outcome = MetricOutcome.for_row(
-                memo, metric, status="error", rationale=screen_error
+                row, metric, status="error", rationale=screen_error
             )
         elif not relevance.get(metric):
             outcome = MetricOutcome.for_row(
-                memo,
+                row,
                 metric,
                 status="skipped",
-                rationale="Memo lacks sufficient information for this metric.",
+                rationale="Text lacks sufficient information for this metric.",
             )
         else:
             try:
-                result = score_document(memo.text, agent.prompt, max_chars=max_chars)
+                result = score_document(row.text, agent, max_chars=max_chars)
             except Exception as exc:  # noqa: BLE001 - keep going on the next metric
                 log.append(f"    {metric}: error - {exc}")
                 outcome = MetricOutcome.for_row(
-                    memo, metric, status="error", rationale=str(exc)
+                    row, metric, status="error", rationale=str(exc)
                 )
             else:
+                shown = "no score" if result.score is None else str(result.score)
                 log.append(
-                    f"    {metric}: {result.score:+d} ({result.confidence}) {result.rationale}"
+                    f"    {metric}: {shown} on {agent.score_min}..{agent.score_max} "
+                    f"({result.confidence}) {result.rationale}"
                 )
                 outcome = MetricOutcome.for_row(
-                    memo,
+                    row,
                     metric,
-                    status="scored",
-                    credit_name=result.credit_name,
+                    status="skipped" if result.score is None else "scored",
                     score=result.score,
                     rationale=result.rationale,
                     evidence=result.evidence,
@@ -274,16 +255,16 @@ class _ScoringRun:
         self,
         args: argparse.Namespace,
         agents: dict[str, Agent],
-        memos: list[MemoRow],
+        rows: list[TextRow],
     ) -> None:
         self.args = args
         self.agents = agents
-        self.memos = memos
+        self.rows = rows
         self.run_id = uuid4().hex[:12]
         self.run_time = datetime.now(timezone.utc)
         self.progress_csv = args.progress_csv or DEFAULT_PROGRESS_CSV
         self.workers = max(1, args.workers)
-        self.summaries = {name: agent.summary for name, agent in agents.items()}
+        self.descriptions = {name: agent.description for name, agent in agents.items()}
 
         self._lock = threading.Lock()
         self._by_row: dict[int, list[MetricOutcome]] = defaultdict(list)
@@ -333,14 +314,14 @@ class _ScoringRun:
         with self._lock:
             return len(self._by_row)
 
-    def _fill_row_errors(self, memo: MemoRow, exc: Exception) -> None:
+    def _fill_row_errors(self, row: TextRow, exc: Exception) -> None:
         """Record errors for metrics a failed row never reported."""
         with self._lock:
-            recorded = {o.metric for o in self._by_row.get(memo.sheet_row, [])}
+            recorded = {o.metric for o in self._by_row.get(row.sheet_row, [])}
         for metric in self.agents:
             if metric not in recorded:
                 self.record(
-                    MetricOutcome.for_row(memo, metric, status="error", rationale=str(exc))
+                    MetricOutcome.for_row(row, metric, status="error", rationale=str(exc))
                 )
 
     def _checkpoint(self, done: int) -> None:
@@ -358,31 +339,31 @@ class _ScoringRun:
             print(f"  -- checkpoint: {written} results written ({done} rows done)")
 
     def execute(self) -> bool:
-        """Run every memo. Returns True if interrupted."""
+        """Run every row. Returns True if interrupted."""
         pool = ThreadPoolExecutor(max_workers=self.workers)
         futures = {
             pool.submit(
                 _process_row,
-                memo,
+                row,
                 self.agents,
-                self.summaries,
+                self.descriptions,
                 no_screen=self.args.no_screen,
                 max_chars=self.args.max_chars,
                 on_outcome=self.record,
-            ): memo
-            for memo in self.memos
+            ): row
+            for row in self.rows
         }
         done = 0
         try:
             for future in as_completed(futures):
-                memo = futures[future]
+                row = futures[future]
                 try:
                     log = future.result()
                 except Exception as exc:  # noqa: BLE001 - one bad row must not kill the run
                     log = [f"  row failed: {exc}"]
-                    self._fill_row_errors(memo, exc)
+                    self._fill_row_errors(row, exc)
                 done += 1
-                print(f"\n[{done}/{len(self.memos)}] row {memo.sheet_row} (id {memo.record_id})")
+                print(f"\n[{done}/{len(self.rows)}] row {row.sheet_row} (id {row.record_id})")
                 for line in log:
                     print(line)
                 if self.args.checkpoint_every > 0 and done % self.args.checkpoint_every == 0:
@@ -416,8 +397,12 @@ def main(argv: list[str] | None = None) -> int:
 def _run(args: argparse.Namespace) -> int:
     limit = None if args.all else args.limit
     try:
-        headers, memos = read_memos(
-            args.workbook, sheet=args.sheet, limit=limit, skip=args.skip
+        headers, rows = read_rows(
+            args.workbook,
+            sheet=args.sheet,
+            text_column=args.text_column,
+            limit=limit,
+            skip=args.skip,
         )
     except PermissionError:
         print(
@@ -431,23 +416,25 @@ def _run(args: argparse.Namespace) -> int:
         return 1
 
     try:
-        agents, unused = _resolve_metrics(headers, args.agent_dir, args.metrics)
+        agents = _resolve_metrics(args.agent_dir, args.metrics)
     except Exception as exc:  # noqa: BLE001 - CLI boundary: report cleanly, no traceback
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
     print(f"workbook: {args.workbook}")
-    print(f"rows:     {len(memos)}" + ("" if args.all else f" (limit {args.limit})"))
-    print(f"agents:   {', '.join(agents)}")
-    if unused:
-        print(f"ignored columns (no agent definition): {', '.join(unused)}")
+    print(f"rows:     {len(rows)}" + ("" if args.all else f" (limit {args.limit})"))
+    print("agents:   " + ", ".join(
+        f"{name} ({a.score_min}..{a.score_max})" for name, a in agents.items()
+    ))
+    new_columns = [m for m in agents if m not in headers]
+    if new_columns:
+        print(f"new columns to add: {', '.join(new_columns)}")
 
     if args.dry_run:
-        for memo in memos:
-            preview = memo.text[:200].replace("\n", " ")
+        for row in rows:
+            preview = row.text[:200].replace("\n", " ")
             print(
-                f"  row {memo.sheet_row} | id {memo.record_id} | issuer "
-                f"{memo.issuer_id} | {memo.commentary_type} | {len(memo.text)} chars"
+                f"  row {row.sheet_row} | id {row.record_id} | {len(row.text)} chars"
                 f"\n      {preview}"
             )
         return 0
@@ -480,7 +467,7 @@ def _run(args: argparse.Namespace) -> int:
     if effort:
         print(f"reasoning effort: {effort}")
 
-    run = _ScoringRun(args, agents, memos)
+    run = _ScoringRun(args, agents, rows)
     print(f"workers:  {run.workers}")
     print(f"run id:   {run.run_id}")
     print(f"progress: {run.progress_csv}")
