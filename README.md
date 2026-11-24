@@ -6,7 +6,9 @@ definition, its integer score range, and a rubric. To define a metric for a new
 scenario, copy the
 [agent instructions template](templates/agent_instructions.template.md).
 [Customer Satisfaction](agents/Customer%20Satisfaction.md) is a worked example
-built from that template, and it is what the code runs by default.
+built from that template, and it is what the code runs by default. For a
+walkthrough, see
+[Example use case: Customer Satisfaction](#example-use-case-customer-satisfaction).
 
 There are two entry points:
 
@@ -98,6 +100,103 @@ and avoid the characters Windows does not allow in file names
 
 Agent files are trusted configuration because they become the system prompt.
 Review changes to them the way you would review code.
+
+## Example use case: Customer Satisfaction
+
+The repository ships with one agent,
+[agents/Customer Satisfaction.md](agents/Customer%20Satisfaction.md). It is
+the template filled in for a concrete scenario.
+
+**Scenario.** A support or customer-experience team has a backlog of customer
+feedback: product reviews, support tickets, survey comments, and customer
+emails. They want each item scored 1–5 for how satisfied the customer is,
+together with a short rationale and the quote behind the score. With that, the
+backlog can be sorted, filtered, and tracked over time.
+
+### What the agent defines
+
+| Part of the file | Customer Satisfaction choice |
+| ---------------- | ---------------------------- |
+| Scale (`score_min`..`score_max`) | `1..5`, where 5 is delighted and 1 is very dissatisfied |
+| `description` | How satisfied a customer is with a product or service, judged from their own written feedback |
+| Dimensions | Product quality, value for money, service experience, problem resolution, loyalty intent, emotional tone |
+| Explicit-rating anchor | A star rating ("2/5 stars") or a survey answer ("Overall satisfaction: 4") anchors the score, unless the rest of the text contradicts it |
+| Out of scope | Feature requests, neutral questions, and third parties (couriers, marketplaces, payment providers), unless the customer ties them to their satisfaction |
+| Rubric | 5 Very satisfied, 4 Satisfied, 3 Mixed, 2 Dissatisfied, 1 Very dissatisfied; each level has a Definition and an Example |
+
+Text with no satisfaction signal at all, such as a request to change a billing
+address, gets no score rather than a 3.
+
+### Running it
+
+1. **Set up** the environment and Foundry access as described in
+   [Setup](#setup).
+2. **Prepare the input.** Put one piece of feedback per row in a workbook
+   column named `text`. An `id` column is optional; if present, it is carried
+   through to the outputs. Cells can hold plain text or HTML. For example,
+   `samplefiles\feedback.xlsx` (the `samplefiles` folder is git-ignored):
+
+   | id | text |
+   | -- | ---- |
+   | t1 | Five stars. Arrived early, works perfectly, and support sorted my login question in minutes. |
+   | t2 | `<p>It's okay.</p><p>Battery life is poor but the screen is gorgeous. Undecided about renewing.</p>` |
+   | t3 | Can you send me a copy of the W-9 for our vendor records? |
+
+   If the feedback is in a column with a different header, e.g. `comments`,
+   pass `--text-column comments` instead of renaming the column.
+3. **Select the agent.** Customer Satisfaction is the only agent in `agents/`,
+   so every run uses it by default. If you add more agents later, pass
+   `--metrics "Customer Satisfaction"` to run only this one.
+4. **Dry-run, then score.** The dry run confirms that the text column is found
+   and that a `Customer Satisfaction` column will be added. With a single
+   agent, `--no-screen` saves one model call per row.
+
+   ```powershell
+   python score_excel.py "samplefiles\feedback.xlsx" --dry-run
+   python score_excel.py "samplefiles\feedback.xlsx" --no-screen
+   ```
+
+5. **Read the results.** The workbook gains a `Customer Satisfaction`
+   column. The `agent_scores_detail` sheet holds the rationale, evidence, and
+   confidence behind each score. A test run on the rows above produced:
+
+   | id | Customer Satisfaction | Rationale (abridged) |
+   | -- | --------------------- | -------------------- |
+   | t1 | 5 | Delighted with delivery, performance, and a quick support fix; explicitly five stars |
+   | t2 | 3 | Praise for the screen is offset by poor battery life; unsure about renewing |
+   | t3 | SKIPPED | No satisfaction signal; an administrative request |
+
+   Model output can vary slightly from run to run.
+
+To score a single document instead, such as a complaint email saved as a PDF,
+use `score_pdf.py`. It uses this agent by default and appends the result to
+`out\scores.csv`:
+
+```powershell
+python score_pdf.py "samplefiles\complaint.pdf"
+```
+
+### Adapting the use case
+
+To fit the use case to your own feedback, edit
+[agents/Customer Satisfaction.md](agents/Customer%20Satisfaction.md). Then rerun
+the dry run to confirm the file still loads.
+
+- **Different scale.** For a 0–10 scale like NPS, change `score_min` and
+  `score_max` and rewrite the Rubric to match. Write one level per integer, or
+  use bands such as "9-10" and "7-8".
+- **Your domain.** Rewrite the Role, Source material, and Dimensions to name
+  your product, your channels, and the signals that matter to you, e.g.
+  "onboarding friction" for a SaaS product or "delivery time" for retail.
+- **Scope.** Move topics into or out of the "Ignore ..." line under
+  Constraints, e.g. count courier complaints if delivery is part of your
+  service.
+- **Column name.** Renaming the file renames the workbook column and the
+  `--metrics` value. For example, `agents/CSAT.md` writes to a `CSAT` column.
+- **More metrics on the same feedback.** Copy the template again for a second
+  agent, e.g. `agents/Churn Risk.md`. Every run then scores both agents. Leave
+  screening on: with several agents, it skips the agents that a row has no
+  signal for.
 
 ## How the Excel run works
 
